@@ -12,6 +12,11 @@ export class CustomersController {
     return this.customersService.create(createCustomerDto);
   }
 
+  @Post('import')
+  importCustomers(@Body() body: { customers: any[] }) {
+    return this.customersService.importCustomers(body?.customers);
+  }
+
   @Get()
   findAll() {
     return this.customersService.findAll();

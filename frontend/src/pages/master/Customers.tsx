@@ -1,6 +1,7 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Edit, Trash2, CheckCircle, Users, Grid, Maximize, Minimize, Search, Eye, DollarSign, Plus, X } from 'lucide-react';
+import { Edit, Trash2, CheckCircle, Users, Grid, Maximize, Minimize, Search, Eye, DollarSign, Plus, X, Upload, Download } from 'lucide-react';
+import * as XLSX from 'xlsx';
 import { useForm, Controller } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
@@ -54,7 +55,119 @@ const Customers = () => {
   const [isFullTable, setIsFullTable] = useState(false);
   const [selectedCustomerForRates, setSelectedCustomerForRates] = useState<any>(null);
   const [isMobileDrawerOpen, setIsMobileDrawerOpen] = useState(false);
+  const [importPreview, setImportPreview] = useState<any[] | null>(null);
+  const [isImporting, setIsImporting] = useState(false);
+  const [importProgress, setImportProgress] = useState(0);
+  const [importResult, setImportResult] = useState<{ created: number; updated: number; skipped: number; errors: any[] } | null>(null);
+  const importFileRef = useRef<HTMLInputElement>(null);
   const { formatCurrency, settings } = useSettings();
+
+  const customerImportColumns = [
+    'Customer Name',
+    'Contact Person',
+    'Mobile Number',
+    'Email',
+    'Billing Address',
+    'State',
+    'GST Number',
+    'Shipping Address',
+    'Opening Balance',
+    'Balance Type',
+    'Credit Limit',
+    'Credit Days',
+  ];
+
+  const handleDownloadTemplate = () => {
+    const ws = XLSX.utils.aoa_to_sheet([
+      customerImportColumns,
+      ['Sample Customer', 'John Doe', '9876543210', 'info@sample.com', '123 Main Road, Salem - 636001', '33 - Tamil Nadu', '33AABCU9603R1ZM', '', 0, 'Dr', 0, 30],
+    ]);
+    ws['!cols'] = Array(customerImportColumns.length).fill({ wch: 20 });
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'Customers');
+    XLSX.writeFile(wb, 'customers_import_template.xlsx');
+  };
+
+  const handleImportFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = (ev) => {
+      const data = new Uint8Array(ev.target!.result as ArrayBuffer);
+      const wb = XLSX.read(data, { type: 'array' });
+      const ws = wb.Sheets[wb.SheetNames[0]];
+      const rows: any[] = XLSX.utils.sheet_to_json(ws, { defval: '' });
+      if (!rows.length) { toast.error('No data found in file'); return; }
+
+      const dbAliasMap: Record<string, string> = {
+        name: 'Customer Name',
+        contactPerson: 'Contact Person',
+        phone: 'Mobile Number',
+        email: 'Email',
+        address: 'Billing Address',
+        state: 'State',
+        gstNumber: 'GST Number',
+        shippingAddress: 'Shipping Address',
+        openingBalance: 'Opening Balance',
+        openingBalanceType: 'Balance Type',
+        creditLimit: 'Credit Limit',
+        creditDays: 'Credit Days',
+      };
+
+      const filteredRows = rows.map(row => {
+        const filteredRow: any = {};
+        customerImportColumns.forEach(col => {
+          const dbKey = Object.keys(dbAliasMap).find(k => dbAliasMap[k] === col);
+          if (row[col] !== undefined) {
+            filteredRow[col] = row[col];
+          } else if (dbKey && row[dbKey] !== undefined) {
+            filteredRow[col] = row[dbKey];
+          }
+        });
+        return filteredRow;
+      });
+
+      if (filteredRows.length > 0 && Object.keys(filteredRows[0]).length === 0) {
+        toast.error('No valid customer columns found in the uploaded file');
+        return;
+      }
+
+      setImportResult(null);
+      setImportProgress(0);
+      setImportPreview(filteredRows);
+    };
+    reader.readAsArrayBuffer(file);
+    e.target.value = '';
+  };
+
+  const handleConfirmImport = async () => {
+    if (!importPreview) return;
+    setIsImporting(true);
+    setImportProgress(0);
+    setImportResult(null);
+    try {
+      const res = await api.post('/customers/import', { customers: importPreview }, {
+        onUploadProgress: (e) => {
+          if (e.total) setImportProgress(Math.round((e.loaded / e.total) * 100));
+        }
+      });
+      setImportProgress(100);
+      setImportResult({ created: res.data.created, updated: res.data.updated, skipped: res.data.skipped, errors: res.data.errors || [] });
+      queryClient.invalidateQueries({ queryKey: ['customers'] });
+    } catch (err: any) {
+      toast.error(err?.response?.data?.message || 'Import failed');
+    } finally {
+      setIsImporting(false);
+    }
+  };
+
+  const handleDownloadErrorReport = () => {
+    if (!importResult?.errors?.length) return;
+    const ws = XLSX.utils.json_to_sheet(importResult.errors);
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'Errors');
+    XLSX.writeFile(wb, 'customer_import_error_report.xlsx');
+  };
 
   const { register, handleSubmit, reset, setValue, control, formState: { errors } } = useForm<CustomerFormValues>({
     resolver: zodResolver(customerSchema) as any,
@@ -429,7 +542,7 @@ const Customers = () => {
             <div className="hidden md:block bg-gray-500 text-white text-[11px] font-bold px-2 py-1 rounded-xl">
               {filteredCustomers.length} Customers
             </div>
-            <div className="flex flex-row items-center gap-2 w-full md:w-auto">
+            <div className="flex flex-row flex-wrap items-center gap-2 w-full md:w-auto">
               <div className="relative flex-1 md:flex-none">
                 <div className="absolute inset-y-0 left-0 pl-2 flex items-center pointer-events-none">
                   <Search size={14} className="text-gray-400" />
@@ -439,9 +552,28 @@ const Customers = () => {
                   value={searchTerm}
                   onChange={(e) => setSearchTerm(e.target.value)}
                   placeholder="Search customer by name or phone..."
-                  className="pl-7 pr-3 py-1 border border-[#ccc] rounded text-[12px] w-full md:w-64 outline-none focus:border-[#3B82F6]"
+                  className="pl-7 pr-3 py-1 border border-[#ccc] rounded text-[12px] w-full md:w-56 outline-none focus:border-[#3B82F6]"
                 />
               </div>
+              <button
+                type="button"
+                onClick={handleDownloadTemplate}
+                className="whitespace-nowrap px-2.5 py-1 border border-[#16A34A] rounded bg-white text-[#16A34A] text-[12px] font-bold hover:bg-green-50 flex items-center gap-1"
+                title="Download Excel Template"
+              >
+                <Download size={13} />
+                <span>Template</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => importFileRef.current?.click()}
+                className="whitespace-nowrap px-2.5 py-1 border border-[#7C3AED] rounded bg-white text-[#7C3AED] text-[12px] font-bold hover:bg-purple-50 flex items-center gap-1"
+                title="Import Customers from Excel"
+              >
+                <Upload size={13} />
+                <span>Import</span>
+              </button>
+              <input ref={importFileRef} type="file" accept=".xlsx,.xls,.csv" className="hidden" onChange={handleImportFile} />
               <button
                 type="button"
                 onClick={handleAddNew}
@@ -562,6 +694,79 @@ const Customers = () => {
           customer={selectedCustomerForRates}
           onClose={() => setSelectedCustomerForRates(null)}
         />
+      )}
+
+      {/* Import Preview Modal */}
+      {importPreview && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+          <div className="bg-white rounded-lg shadow-2xl w-full max-w-5xl max-h-[85vh] flex flex-col">
+            <div className="bg-[#7C3AED] text-white px-4 py-3 rounded-t-lg flex justify-between items-center shrink-0">
+              <span className="font-bold text-[14px] flex items-center gap-2"><Upload size={16} /> Import Preview — {importPreview.length} rows</span>
+              {!isImporting && <button onClick={() => { setImportPreview(null); setImportResult(null); setImportProgress(0); }} className="hover:text-red-300"><X size={18} /></button>}
+            </div>
+
+            {isImporting ? (
+              <div className="flex-1 flex flex-col items-center justify-center p-8 gap-4">
+                <p className="font-bold text-[#7C3AED] text-[15px]">Uploading & Importing... {importProgress}%</p>
+                <div className="w-full bg-gray-200 rounded-full h-4">
+                  <div className="bg-[#7C3AED] h-4 rounded-full transition-all duration-300" style={{ width: `${importProgress}%` }} />
+                </div>
+                <p className="text-[12px] text-gray-500">Please wait, do not close this window.</p>
+              </div>
+            ) : importResult ? (
+              <div className="flex-1 flex flex-col items-center justify-center p-8 gap-4">
+                <p className="font-bold text-[15px] text-[#16A34A]">Import Complete!</p>
+                <div className="grid grid-cols-3 gap-4 w-full max-w-md">
+                  <div className="bg-green-50 border border-green-200 rounded p-3 text-center">
+                    <p className="text-[22px] font-bold text-green-700">{importResult.created}</p>
+                    <p className="text-[11px] text-green-600 font-bold">CREATED</p>
+                  </div>
+                  <div className="bg-blue-50 border border-blue-200 rounded p-3 text-center">
+                    <p className="text-[22px] font-bold text-blue-700">{importResult.updated}</p>
+                    <p className="text-[11px] text-blue-600 font-bold">UPDATED</p>
+                  </div>
+                  <div className="bg-gray-50 border border-gray-200 rounded p-3 text-center">
+                    <p className="text-[22px] font-bold text-gray-600">{importResult.skipped}</p>
+                    <p className="text-[11px] text-gray-500 font-bold">SKIPPED</p>
+                  </div>
+                </div>
+                {importResult.errors.length > 0 && (
+                  <div className="w-full max-w-md bg-red-50 border border-red-200 rounded p-3 text-center">
+                    <p className="text-[14px] font-bold text-red-600">{importResult.errors.length} Errors found</p>
+                    <button onClick={handleDownloadErrorReport} className="mt-2 px-4 py-1.5 bg-red-600 hover:bg-red-700 text-white font-bold rounded text-[12px] flex items-center gap-1 mx-auto">
+                      <Download size={13} /> Download Error Report
+                    </button>
+                  </div>
+                )}
+                <button onClick={() => { setImportPreview(null); setImportResult(null); setImportProgress(0); }} className="px-6 py-2 bg-[#7C3AED] hover:bg-[#6D28D9] text-white font-bold rounded text-[12px]">Close</button>
+              </div>
+            ) : (
+              <>
+                <div className="overflow-auto flex-1 p-3">
+                  <table className="w-full text-[11px] whitespace-nowrap border border-gray-200">
+                    <thead className="bg-gray-100 sticky top-0">
+                      <tr>{Object.keys(importPreview[0]).map(k => <th key={k} className="px-2 py-1.5 border border-gray-200 text-left font-bold">{k}</th>)}</tr>
+                    </thead>
+                    <tbody>
+                      {importPreview.map((row, i) => (
+                        <tr key={i} className={i % 2 === 0 ? 'bg-white' : 'bg-gray-50'}>
+                          {Object.values(row).map((v: any, j) => <td key={j} className="px-2 py-1 border border-gray-100">{v}</td>)}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                <div className="p-3 border-t flex justify-end gap-2 shrink-0">
+                  <p className="text-[11px] text-gray-500 flex-1 self-center">Existing customers (matched by GST number or name) will be updated. New ones will be created.</p>
+                  <button onClick={() => { setImportPreview(null); setImportResult(null); }} className="px-4 py-2 bg-gray-500 text-white font-bold rounded text-[12px]">Cancel</button>
+                  <button onClick={handleConfirmImport} className="px-4 py-2 bg-[#7C3AED] hover:bg-[#6D28D9] text-white font-bold rounded text-[12px] flex items-center gap-2">
+                    <Upload size={13} /> Confirm Import ({importPreview.length} rows)
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
       )}
     </div>
   );
